@@ -81,6 +81,14 @@
     return 'We could not connect to secure payments. Please try again, or contact the foundation for help.';
   }
 
+  // Keep diagnostics useful without exposing upstream messages, keys, or client secrets.
+  const diagnosticCodes = new Set([
+    'not_configured', 'payment_unavailable', 'payment_connection', 'temporarily_unavailable',
+    'origin_denied', 'preflight_denied', 'rate_limited', 'donation_changed', 'monthly_unavailable',
+    'invalid_amount', 'invalid_frequency', 'invalid_request', 'invalid_request_id', 'invalid_session', 'invalid_json',
+    'json_required', 'body_too_large', 'session_not_found', 'cancellation_pending', 'method_not_allowed', 'not_found'
+  ]);
+
   async function api(path, body) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
@@ -91,7 +99,15 @@
         headers: body ? { 'Content-Type': 'application/json' } : {},
         ...(body ? { body: JSON.stringify(body) } : {})
       });
-      if (!response.ok) throw new Error(publicError(response.status));
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        const code = diagnosticCodes.has(data?.code) ? data.code : 'unknown_error';
+        const problem = new Error(publicError(response.status));
+        problem.status = response.status;
+        problem.code = code;
+        console.warn('Donation request failed.', { route: path, status: response.status, code });
+        throw problem;
+      }
       return await response.json();
     } catch (problem) {
       if (problem.name === 'AbortError' || problem instanceof TypeError || problem instanceof SyntaxError) {
@@ -229,18 +245,15 @@
       await loadStripe();
       if (thisEpoch !== epoch) return;
       stripe ||= window.Stripe(settings.publishableKey);
-      let sessionPromise;
+      // Create the session first so a server error is caught here, before Stripe mounts an iframe.
+      const result = await api('/checkout-session', { ...attemptSelection, requestId });
+      if (thisEpoch !== epoch || stage !== 'creating') return;
+      if (typeof result.clientSecret !== 'string' || !/^cs_(test_|live_)?[A-Za-z0-9]+$/.test(result.sessionId || '')) {
+        throw new Error('The secure payment form could not be opened. Please try again.');
+      }
+      sessionId = result.sessionId;
       const createdCheckout = await stripe.createEmbeddedCheckoutPage({
-        fetchClientSecret: () => {
-          sessionPromise ||= api('/checkout-session', { ...attemptSelection, requestId }).then(result => {
-            if (typeof result.clientSecret !== 'string' || !/^cs_(test_|live_)?[A-Za-z0-9]+$/.test(result.sessionId || '')) {
-              throw new Error('The secure payment form could not be opened. Please try again.');
-            }
-            sessionId = result.sessionId;
-            return result.clientSecret;
-          });
-          return sessionPromise;
-        },
+        fetchClientSecret: async () => result.clientSecret,
         onComplete: () => { if (thisEpoch === epoch) void confirmPayment(); }
       });
       // A recovered idempotent session can complete before initialization resolves.

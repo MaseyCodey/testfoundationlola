@@ -105,7 +105,7 @@
         const problem = new Error(publicError(response.status));
         problem.status = response.status;
         problem.code = code;
-        console.warn('Donation request failed.', { route: path, status: response.status, code });
+        console.warn('Donation request failed.', JSON.stringify({ route: path, status: response.status, code }));
         throw problem;
       }
       return await response.json();
